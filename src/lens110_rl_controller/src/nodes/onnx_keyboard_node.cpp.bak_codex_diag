@@ -1,0 +1,600 @@
+/*
+ * @Description: ONNX keyboard-controlled node — warmup (stand PD) → policy
+ *               (walk PD + ONNX action).  Velocity commands come from /rl_cmd.
+ * @Version: V1.0
+ * @Date: 2025-12-09
+ * Copyright (C) 2024-2050 Lens All rights reserved.
+ */
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "rclcpp/rclcpp.hpp"
+#include "geometry_msgs/msg/twist.hpp"
+
+#include "lens110_rl_controller/controller/stand_controller.hpp"
+#include "lens110_rl_controller/imu/imu_subscriber.hpp"
+#include "lens110_rl_controller/motor/lens110_motor_interface.hpp"
+#include "lens110_rl_controller/policy/obs_builder.hpp"
+#include "lens110_rl_controller/policy/onnx_policy.hpp"
+
+using namespace std::chrono_literals;
+using lens110_rl_controller::ImuSubscriber;
+using lens110_rl_controller::Lens110MotorInterface;
+using lens110_rl_controller::ObsBuilder;
+using lens110_rl_controller::OnnxPolicy;
+using lens110_rl_controller::StandController;
+
+// ======================================================================
+//  Helper: element-wise min / max
+// ======================================================================
+static void vecMinMax(const std::vector<float> & v,
+                      float & vmin, float & vmax) {
+  if (v.empty()) { vmin = 0; vmax = 0; return; }
+  auto [lo, hi] = std::minmax_element(v.begin(), v.end());
+  vmin = *lo;
+  vmax = *hi;
+}
+static void vecMinMax(const std::vector<double> & v,
+                      double & vmin, double & vmax) {
+  if (v.empty()) { vmin = 0; vmax = 0; return; }
+  auto [lo, hi] = std::minmax_element(v.begin(), v.end());
+  vmin = *lo;
+  vmax = *hi;
+}
+
+// ======================================================================
+//  Safety limits
+// ======================================================================
+static constexpr double kMaxImuAgeSec = 0.1;
+static constexpr double kMaxTiltRad   = 0.8;
+
+// ======================================================================
+//  main
+// ======================================================================
+int main(int argc, char ** argv) {
+  rclcpp::init(argc, argv);
+
+  // ---- ROS node + dedicated executor thread ----
+  auto ros_node = std::make_shared<rclcpp::Node>("onnx_keyboard_node");
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(ros_node);
+
+  std::thread spin_thread([&executor]() {
+    executor.spin();
+  });
+
+  struct SpinGuard {
+    rclcpp::executors::SingleThreadedExecutor & exec;
+    std::thread & thr;
+    ~SpinGuard() {
+      exec.cancel();
+      if (thr.joinable()) thr.join();
+    }
+  } spin_guard{executor, spin_thread};
+
+  // ---- config paths ----
+  const std::string params_file =
+      "src/lens110_rl_controller/third_party/config/actuator_params_config.json";
+  const std::string config_file =
+      "src/lens110_rl_controller/third_party/config/actuator_config.json";
+  const std::string ethercat_device = "enp3s0";
+  const std::string model_path =
+      "src/lens110_rl_controller/models/L110_policy_0101.onnx";
+
+  // ---- constants ----
+  const auto & leg_joints = StandController::jointNames();
+  const auto & default_policy_q = StandController::defaultPolicyQ();
+  const auto & joint_direction = StandController::jointDirection();
+  const auto & stand_kp = StandController::standKp();
+  const auto & stand_kd = StandController::standKd();
+  const auto default_real_q = StandController::defaultRealQ();
+
+  // Walk-specific defaults (YAML init_state.default_joint_angle, ankles 0.29)
+  const auto & walk_default_policy_q = StandController::walkDefaultPolicyQ();
+  const auto walk_default_real_q = StandController::walkDefaultRealQ();
+
+  constexpr int kControlHz = 100;
+  constexpr double kDt = 1.0 / static_cast<double>(kControlHz);
+  constexpr auto kCycleTimeUs =
+      std::chrono::microseconds(1000000 / kControlHz);
+
+  constexpr double kActionScale = 0.25;
+  constexpr double kObsClip     = 50.0;
+
+  // ---- /rl_cmd subscriber (replaces hardcoded velocity constants) ----
+  std::mutex cmd_mutex;
+  double     cmd_vx   = 0.0;
+  double     cmd_vy   = 0.0;
+  double     cmd_dyaw = 0.0;
+  rclcpp::Time last_cmd_time = ros_node->now();
+
+  auto cmd_sub = ros_node->create_subscription<geometry_msgs::msg::Twist>(
+      "/rl_cmd",
+      rclcpp::QoS(10),
+      [&](const geometry_msgs::msg::Twist::SharedPtr msg) {
+        std::lock_guard<std::mutex> lock(cmd_mutex);
+        cmd_vx   = std::clamp(msg->linear.x,  -0.2, 0.3);
+        cmd_vy   = std::clamp(msg->linear.y,  -0.1, 0.1);
+        cmd_dyaw = std::clamp(msg->angular.z, -0.4, 0.4);
+        last_cmd_time = ros_node->now();
+      });
+
+  std::cout << "       /rl_cmd subscriber created." << std::endl;
+
+  // ---- policy control parameters ----
+  constexpr bool   kEnablePolicyControl = true;
+  constexpr double kPolicyAlpha         = 1.0;   // 0: no effect, 1: full ONNX action
+  constexpr double kActionClipReal      = 3.0;  // clip ONNX action to real limits before scaling
+
+  // TODO: move to config — straight-line yaw drift compensation bias
+  constexpr double kDyawBias = 0.012;
+
+  // ---- static stand state machine ----
+  enum class StandMode { WALK, ZERO_SETTLE, STATIC_STAND };
+  StandMode stand_mode = StandMode::WALK;
+  double    zero_cmd_elapsed = 0.0;   // seconds since cmd became zero
+  constexpr double kZeroSettleSec = 0.8;
+
+  auto standModeName = [](StandMode m) -> const char * {
+    switch (m) {
+      case StandMode::WALK:         return "WALK";
+      case StandMode::ZERO_SETTLE:  return "ZERO_SETTLE";
+      case StandMode::STATIC_STAND: return "STATIC_STAND";
+    }
+    return "UNKNOWN";
+  };
+
+  // ---- walk PD gains (from config) ----
+  const std::vector<double> walk_kp = {
+      40.0,  40.0,  40.0,  40.0,   5.0,   5.0,
+      40.0,  40.0,  40.0,  40.0,   5.0,   5.0,
+     100.0
+  };
+  const std::vector<double> walk_kd = {
+       5.0,   5.0,   5.0,   5.0,   5.0,   5.0,
+       5.0,   5.0,   5.0,   5.0,   5.0,   5.0,
+       5.0
+  };
+
+  // ---- timing ----
+  constexpr int kHoldCurrentSteps = kControlHz * 1;   // 1 s
+  constexpr int kRampSteps        = kControlHz * 8;   // 8 s
+  constexpr int kWarmupHoldSteps  = kControlHz * 2;   // 2 s (warmup hold)
+
+  // ==================================================================
+  //  1. Motor init
+  // ==================================================================
+  std::cout << "================================================" << std::endl;
+  std::cout << "  LENS110 ONNX Keyboard Node" << std::endl;
+  if (kEnablePolicyControl) {
+    std::cout << "  policy_alpha=" << kPolicyAlpha
+              << "  action_clip_real=" << kActionClipReal
+              << "  (ONNX → motors)" << std::endl;
+  } else {
+    std::cout << "  DRY-RUN mode (ONNX output read-only)" << std::endl;
+  }
+  std::cout << "================================================" << std::endl;
+
+  std::cout << "[1/5] Initialising motors..." << std::endl;
+  Lens110MotorInterface::loadActuatorParamsConfig(params_file);
+
+  Lens110MotorInterface motor;
+  if (!motor.initCanIdAndEthercatRelation(ethercat_device, config_file, 500)) {
+    std::cerr << "ERROR: EtherCAT init failed." << std::endl;
+    rclcpp::shutdown();
+    return -1;
+  }
+  std::cout << "       OK" << std::endl;
+
+  std::vector<double> real_q;
+  if (motor.getCurrentPosition(leg_joints, real_q) != 0 ||
+      real_q.size() < leg_joints.size()) {
+    std::cerr << "ERROR: failed to read joint positions." << std::endl;
+    rclcpp::shutdown();
+    return -1;
+  }
+
+  // ==================================================================
+  //  2. Switch to MIT (stand PD for warmup)
+  // ==================================================================
+  std::cout << "[2/5] Switching to MIT mode..." << std::endl;
+  motor.disableMotor(leg_joints);
+  std::this_thread::sleep_for(200ms);
+
+  std::vector<MotorModeEnum> modes(leg_joints.size(), MODE_MIT);
+  motor.setMotorMode(leg_joints, modes);
+  std::this_thread::sleep_for(200ms);
+  motor.enableMotor(leg_joints);
+  std::this_thread::sleep_for(500ms);
+
+  // ==================================================================
+  //  3. Warmup: stand PD  (hold current → ramp → hold default)
+  // ==================================================================
+  std::cout << "[3/5] Warmup (stand PD): holding current → ramp → hold..."
+            << std::endl;
+
+  const std::vector<double> zero_vel(leg_joints.size(), 0.0);
+  const std::vector<double> zero_tau(leg_joints.size(), 0.0);
+
+  // --- hold current (1 s) ---
+  std::cout << "       Hold current 1s..." << std::endl;
+  for (int i = 0; i < kHoldCurrentSteps; ++i) {
+    motor.setTargetMit(leg_joints, real_q, zero_vel, zero_tau,
+                       stand_kp, stand_kd);
+    std::this_thread::sleep_for(kCycleTimeUs);
+  }
+
+  // --- ramp to default (8 s) ---
+  std::cout << "       Ramp to default 8s..." << std::endl;
+  std::vector<double> start_q = real_q;
+  for (int step = 1; step <= kRampSteps; ++step) {
+    double alpha = static_cast<double>(step) / kRampSteps;
+    std::vector<double> tgt(13, 0.0);
+    for (int i = 0; i < 13; ++i) {
+      tgt[i] = (1.0 - alpha) * start_q[i] + alpha * default_real_q[i];
+    }
+    motor.setTargetMit(leg_joints, tgt, zero_vel, zero_tau,
+                       stand_kp, stand_kd);
+    if (step % 100 == 0) {
+      std::cout << "         ramp step=" << step << " alpha=" << alpha
+                << std::endl;
+    }
+    std::this_thread::sleep_for(kCycleTimeUs);
+  }
+
+  // --- hold default (2 s, still stand PD) ---
+  std::cout << "       Hold default 2s..." << std::endl;
+  for (int i = 0; i < kWarmupHoldSteps; ++i) {
+    motor.setTargetMit(leg_joints, default_real_q, zero_vel, zero_tau,
+                       stand_kp, stand_kd);
+    std::this_thread::sleep_for(kCycleTimeUs);
+  }
+  std::cout << "       Warmup complete." << std::endl;
+
+  // ==================================================================
+  //  4. Load ONNX + IMU
+  // ==================================================================
+  std::cout << "[4/5] Loading ONNX model: " << model_path << std::endl;
+  OnnxPolicy policy(model_path);
+  ObsBuilder obs_builder(policy.frameStack());
+
+  std::cout << "       frame_stack=" << policy.frameStack()
+            << "  input_dim=" << policy.inputDim()
+            << "  output_dim=" << policy.outputDim()
+            << std::endl;
+
+  const std::string imu_topic = "/imu";
+  std::cout << "[5/5] Setting up IMU subscriber..." << std::endl;
+  std::cout << "       imu topic: " << imu_topic << std::endl;
+  std::cout << "       publishers: "
+            << ros_node->count_publishers(imu_topic) << std::endl;
+
+  ImuSubscriber imu_sub(ros_node.get(), imu_topic);
+  std::this_thread::sleep_for(100ms);
+  std::cout << "       publishers (after 100ms): "
+            << ros_node->count_publishers(imu_topic) << std::endl;
+
+  {
+    int wait = 0;
+    while (!imu_sub.hasData() && wait < 150) {
+      std::this_thread::sleep_for(20ms);
+      wait++;
+    }
+    if (imu_sub.hasData()) {
+      std::cout << "       *** IMU data received ***" << std::endl;
+    } else {
+      std::cout << "       WARNING: No IMU data." << std::endl;
+    }
+  }
+
+  // ==================================================================
+  //  5. Policy control loop (walk PD + ONNX action)
+  // ==================================================================
+  std::cout << "================================================" << std::endl;
+  std::cout << "  POLICY phase: walk PD + ONNX action" << std::endl;
+  std::cout << "  policy_alpha=" << kPolicyAlpha
+            << "  action_clip_real=" << kActionClipReal
+            << "  enable_policy_control="
+            << (kEnablePolicyControl ? "true" : "false") << std::endl;
+  std::cout << "================================================" << std::endl;
+
+  std::vector<float>  last_applied_action(12, 0.0f);
+  std::vector<float>  last_inferred_action(12, 0.0f);
+  std::vector<double> prev_real_q = default_real_q;
+  double phase_time = 0.0;
+  int    step       = 0;
+  bool   running    = true;
+
+  while (running && rclcpp::ok()) {
+    // --- read q ---
+    motor.getCurrentPosition(leg_joints, real_q);
+    if (real_q.size() < 13) {
+      std::cerr << "ERROR: incomplete joint reading." << std::endl;
+      break;
+    }
+
+    // --- estimate dq ---
+    std::vector<double> real_dq(13, 0.0);
+    for (size_t i = 0; i < 13; ++i) {
+      real_dq[i] = (real_q[i] - prev_real_q[i]) / kDt;
+    }
+    prev_real_q = real_q;
+
+    // --- policy coordinates ---
+    std::vector<double> policy_q(12, 0.0), policy_dq(12, 0.0);
+    for (int i = 0; i < 12; ++i) {
+      policy_q[i]  = joint_direction[i] * real_q[i];
+      policy_dq[i] = joint_direction[i] * real_dq[i];
+    }
+
+    // --- IMU ---
+    double gx = 0, gy = 0, gz = 0;
+    double roll = 0, pitch = 0, yaw = 0;
+    double imu_age = 999.0;
+    bool   imu_fresh = false;
+
+    if (imu_sub.hasData()) {
+      auto imu_msg = imu_sub.getLatestImu();
+      gx = imu_msg.angular_velocity.x;
+      gy = imu_msg.angular_velocity.y;
+      gz = imu_msg.angular_velocity.z;
+      imu_sub.getEuler(roll, pitch, yaw);
+
+      auto now = ros_node->get_clock()->now();
+      imu_age  = (now - imu_msg.header.stamp).seconds();
+      imu_fresh = (imu_age < kMaxImuAgeSec);
+    }
+
+    // --- safety ---
+    if (imu_sub.hasData() &&
+        (std::abs(roll) > kMaxTiltRad || std::abs(pitch) > kMaxTiltRad)) {
+      std::cerr << "SAFETY: excessive tilt! roll=" << roll
+                << " pitch=" << pitch << std::endl;
+      motor.disableMotor(leg_joints);
+      break;
+    }
+
+    // --- read keyboard command ---
+    double cur_cmd_vx   = 0.0;
+    double cur_cmd_vy   = 0.0;
+    double cur_cmd_dyaw = 0.0;
+
+    {
+      std::lock_guard<std::mutex> lock(cmd_mutex);
+      double cmd_age = (ros_node->now() - last_cmd_time).seconds();
+      if (cmd_age < 0.5) {
+        cur_cmd_vx   = cmd_vx;
+        cur_cmd_vy   = cmd_vy;
+        cur_cmd_dyaw = cmd_dyaw;
+      }
+      // else: timeout → all zeros (stop safely)
+    }
+
+    // --- static stand state machine ---
+    bool cmd_is_zero = (std::abs(cur_cmd_vx)   < 1e-6 &&
+                        std::abs(cur_cmd_vy)   < 1e-6 &&
+                        std::abs(cur_cmd_dyaw) < 1e-6);
+
+    // State transitions
+    switch (stand_mode) {
+      case StandMode::WALK:
+        if (cmd_is_zero) {
+          stand_mode = StandMode::ZERO_SETTLE;
+          zero_cmd_elapsed = 0.0;
+        }
+        break;
+      case StandMode::ZERO_SETTLE:
+        if (!cmd_is_zero) {
+          stand_mode = StandMode::WALK;
+        } else {
+          zero_cmd_elapsed += kDt;
+          if (zero_cmd_elapsed >= kZeroSettleSec) {
+            stand_mode = StandMode::STATIC_STAND;
+            obs_builder.reset();  // flush history → all frames become static stand
+          }
+        }
+        break;
+      case StandMode::STATIC_STAND:
+        if (!cmd_is_zero) {
+          stand_mode = StandMode::WALK;
+        }
+        break;
+    }
+
+    // Determine obs parameters from current mode
+    bool   use_static_stand = false;
+    double obs_cmd_vx   = cur_cmd_vx;
+    double obs_cmd_vy   = cur_cmd_vy;
+    double obs_cmd_dyaw = cur_cmd_dyaw;
+    double obs_static_stand = 0.0;
+
+    switch (stand_mode) {
+      case StandMode::WALK:
+        obs_cmd_dyaw += kDyawBias;  // dyaw bias only in normal walk
+        break;
+      case StandMode::ZERO_SETTLE:
+        // cmd already zero from keyboard; NO dyaw bias during settle
+        break;
+      case StandMode::STATIC_STAND:
+        use_static_stand = true;
+        obs_static_stand = 1.0;
+        obs_cmd_vx   = 0.0;
+        obs_cmd_vy   = 0.0;
+        obs_cmd_dyaw = 0.0;
+        break;
+    }
+
+    // --- ONNX inference ---
+    bool inferred = false;
+    std::vector<float> action(12, 0.0f);
+    std::vector<float> obs_input, single_obs;
+
+    if (imu_fresh) {
+      obs_input = obs_builder.buildObs(
+          phase_time,
+          obs_cmd_vx, obs_cmd_vy, obs_cmd_dyaw, obs_static_stand,
+          policy_q, walk_default_policy_q, policy_dq,
+          last_applied_action,
+          gx, gy, gz, roll, pitch, yaw,
+          use_static_stand);
+
+      single_obs = obs_builder.buildSingleFrame(
+          phase_time,
+          obs_cmd_vx, obs_cmd_vy, obs_cmd_dyaw, obs_static_stand,
+          policy_q, walk_default_policy_q, policy_dq,
+          last_applied_action,
+          gx, gy, gz, roll, pitch, yaw,
+          use_static_stand);
+
+      for (auto & v : obs_input) {
+        v = std::clamp(v, -static_cast<float>(kObsClip),
+                        static_cast<float>(kObsClip));
+      }
+
+      try {
+        action = policy.infer(obs_input);
+        inferred = true;
+      } catch (const std::exception & e) {
+        std::cerr << "ONNX inference error: " << e.what() << std::endl;
+      }
+    }
+
+    // --- NaN/Inf check ---
+    if (inferred) {
+      for (size_t i = 0; i < action.size(); ++i) {
+        if (!std::isfinite(action[i])) {
+          std::cerr << "SAFETY: NaN/Inf in action[" << i << "]" << std::endl;
+          motor.disableMotor(leg_joints);
+          running = false;
+          break;
+        }
+      }
+      if (!running) break;
+    }
+
+    // --- compute motor targets ---
+    std::vector<double> target_pos = default_real_q;  // fallback
+
+    if (inferred) {
+      // 1. Clip raw action to real limits
+      std::vector<float> clipped = action;
+      for (auto & v : clipped) {
+        v = std::clamp(v, -static_cast<float>(kActionClipReal),
+                        static_cast<float>(kActionClipReal));
+      }
+
+      last_inferred_action = action;       // raw (for printing)
+      if (kEnablePolicyControl) {
+        last_applied_action = clipped;     // clipped → feeds back into obs
+      }
+
+      // 2. Real target from action
+      //    policy_target[i] = walk_default_policy_q[i] + clipped[i] * action_scale
+      //    real_target[i]   = joint_direction[i] * policy_target[i]
+      //    target_pos[i]    = walk_default_real_q[i] +
+      //        policy_alpha * (real_target[i] - walk_default_real_q[i])
+      for (int i = 0; i < 12; ++i) {
+        double policy_target =
+            walk_default_policy_q[i] + clipped[i] * kActionScale;
+        double real_target =
+            joint_direction[i] * policy_target;
+        target_pos[i] =
+            walk_default_real_q[i] +
+            kPolicyAlpha * (real_target - walk_default_real_q[i]);
+      }
+      target_pos[12] = 0.0;  // torso_yaw always 0
+    }
+
+    // --- send motor command (walk PD during policy phase) ---
+    if (!imu_fresh) {
+      // IMU stale → disable motors and exit, do NOT hold with walk PD
+      std::cerr << "SAFETY: IMU stale (age=" << imu_age
+                << "s), disabling motors." << std::endl;
+      motor.disableMotor(leg_joints);
+      break;
+    }
+
+    motor.setTargetMit(leg_joints, target_pos, zero_vel, zero_tau,
+                       walk_kp, walk_kd);
+
+    // --- periodic print ---
+    if (step % 100 == 0) {
+      std::cout << std::fixed << std::setprecision(4);
+
+      float obs_min = 0, obs_max = 0;
+      if (inferred) vecMinMax(single_obs, obs_min, obs_max);
+
+      float act_min = 0, act_max = 0;
+      if (inferred) vecMinMax(action, act_min, act_max);
+
+      double tgt_min = 0, tgt_max = 0;
+      vecMinMax(target_pos, tgt_min, tgt_max);
+
+      std::cout << "[" << standModeName(stand_mode)
+                << "] step=" << step
+                << " | imu=" << (imu_fresh ? "OK" : "STALE")
+                << " age=" << imu_age << "s"
+                << " | obs=[" << (inferred ? std::to_string(obs_min) : "-")
+                << "," << (inferred ? std::to_string(obs_max) : "-")
+                << "] act=[" << (inferred ? std::to_string(act_min) : "-")
+                << "," << (inferred ? std::to_string(act_max) : "-")
+                << "] tgt=[" << tgt_min << "," << tgt_max
+                << "]" << std::endl;
+
+      std::cout << "  cmd vx=" << obs_cmd_vx
+                << " vy=" << obs_cmd_vy
+                << " dyaw=" << obs_cmd_dyaw
+                << " stand=" << obs_static_stand
+                << " | settle_t=" << zero_cmd_elapsed << "s"
+                << std::endl;
+
+      std::cout << "  rpy=" << roll << "," << pitch << "," << yaw
+                << " | gyro=" << gx << "," << gy << "," << gz
+                << " | policy_alpha=" << kPolicyAlpha
+                << std::endl;
+
+      if (inferred) {
+        std::cout << "  act[0:3]=" << action[0] << "," << action[1]
+                  << "," << action[2]
+                  << " | tgt[0:3]=" << target_pos[0] << ","
+                  << target_pos[1] << "," << target_pos[2]
+                  << std::endl;
+      }
+    }
+
+    // --- advance phase ---
+    phase_time += kDt;
+    if (phase_time >= ObsBuilder::kCycleTime) {
+      phase_time -= ObsBuilder::kCycleTime;
+    }
+
+    step++;
+    std::this_thread::sleep_for(kCycleTimeUs);
+  }
+
+  // ==================================================================
+  //  6. Clean-up
+  // ==================================================================
+  std::cout << "Disabling motors..." << std::endl;
+  motor.disableMotor(leg_joints);
+  std::this_thread::sleep_for(300ms);
+
+  std::cout << "================================================" << std::endl;
+  std::cout << "  Policy node finished." << std::endl;
+  std::cout << "================================================" << std::endl;
+
+  rclcpp::shutdown();
+  return 0;
+}

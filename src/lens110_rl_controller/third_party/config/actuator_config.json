@@ -1,0 +1,163 @@
+{
+    "acutator_list": [
+        {
+            "ethercat_slave_id": 1,
+            "boardcast":true,
+            "can_id_list": [
+                {
+                    "can_id": 1,
+                    "joint_name": "left_hip_pitch_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_8680_16"
+                },
+                {
+                    "can_id": 2,
+                    "joint_name": "left_hip_roll_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_8680_16"
+                },
+                {
+                    "can_id": 3,
+                    "joint_name": "left_hip_yaw_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 4,
+                    "joint_name": "left_knee_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_8680_16"
+                },
+                {
+                    "can_id": 5,
+                    "joint_name": "left_ankle_upper_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 6,
+                    "joint_name": "left_ankle_lower_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 1,
+                    "joint_name": "right_hip_pitch_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_8680_16"
+                },
+                {
+                    "can_id": 2,
+                    "joint_name": "right_hip_roll_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_8680_16"
+                },
+                {
+                    "can_id": 3,
+                    "joint_name": "right_hip_yaw_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 4,
+                    "joint_name": "right_knee_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_8680_16"
+                },
+                {
+                    "can_id": 5,
+                    "joint_name": "right_ankle_upper_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 6,
+                    "joint_name": "right_ankle_lower_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                }
+            ]
+        },
+        {
+            "ethercat_slave_id": 2,
+            "boardcast":true,
+            "can_id_list": [
+                {
+                    "can_id": 1,
+                    "joint_name": "left_shoulder_pitch_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 2,
+                    "joint_name": "left_shoulder_roll_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 3,
+                    "joint_name": "left_shoulder_yaw_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 4,
+                    "joint_name": "left_elbow_joint",
+                    "port": 1,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 1,
+                    "joint_name": "torso_yaw_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 2,
+                    "joint_name": "right_shoulder_pitch_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 3,
+                    "joint_name": "right_shoulder_roll_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 4,
+                    "joint_name": "right_shoulder_yaw_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                },
+                {
+                    "can_id": 5,
+                    "joint_name": "right_elbow_joint",
+                    "port": 2,
+                    "type": "lens",
+                    "model": "LENS_4310_36"
+                }
+            ]
+        }
+    ]
+}

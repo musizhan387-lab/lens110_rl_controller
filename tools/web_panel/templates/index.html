@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LENS110 Control Panel</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div class="banner">&#9888; Ensure robot is supported / suspended before testing.</div>
+
+<h1>LENS110 Robot Control Panel</h1>
+
+<!-- ================================================================== -->
+<!--  Section 1 — Status                                                -->
+<!-- ================================================================== -->
+<div class="section">
+  <h2 class="section-title">Status</h2>
+  <div class="status-grid">
+    <div class="scard">
+      <span class="scard-label">IMU</span>
+      <b id="st-imu" class="stopped">STOPPED</b>
+    </div>
+    <div class="scard">
+      <span class="scard-label">Keyboard</span>
+      <b id="st-kb" class="stopped">STOPPED</b>
+    </div>
+    <div class="scard">
+      <span class="scard-label">ONNX</span>
+      <b id="st-onnx" class="stopped">STOPPED</b>
+    </div>
+    <div class="scard">
+      <span class="scard-label">Policy</span>
+      <b id="st-policy" class="dim">none</b>
+    </div>
+    <div class="scard cmd-scard">
+      <span class="scard-label">Command</span>
+      <div class="cmd-vals">
+        vx&nbsp;<b id="cmd-vx">-</b>
+        vy&nbsp;<b id="cmd-vy">-</b>
+        dyaw&nbsp;<b id="cmd-dyaw">-</b>
+      </div>
+      <span id="cmd-ts" class="cmd-ts"></span>
+      <button class="btn-icon" onclick="snapRlCmd()" title="Snapshot /rl_cmd now">&#x21bb;</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================================================================== -->
+<!--  Section 2 — Primary Controls                                      -->
+<!-- ================================================================== -->
+<div class="section">
+  <h2 class="section-title">Controls</h2>
+
+  <div class="ctrl-group">
+    <span class="ctrl-label">Start</span>
+    <div class="btn-row">
+      <button class="btn start" onclick="startNode('imu')">IMU</button>
+      <button class="btn start" onclick="startNode('keyboard')">Keyboard</button>
+      <button class="btn start" onclick="startNode('onnx_keyboard')">ONNX Keyboard Policy</button>
+      <button class="btn start" onclick="startNode('onnx_dryrun')">ONNX Fixed Policy</button>
+    </div>
+  </div>
+
+  <div class="ctrl-group">
+    <span class="ctrl-label">Stop</span>
+    <div class="btn-row">
+      <button class="btn stop" onclick="stopNode('imu')">IMU</button>
+      <button class="btn stop" onclick="stopNode('keyboard')">Keyboard</button>
+      <button class="btn stop" onclick="stopNode('onnx')">ONNX</button>
+      <button class="btn safe-stop" onclick="safeStop()">&#x1f6d1; Safe Stop</button>
+      <button class="btn disable-mtr" onclick="disableMotors()">&#x26a1; Disable Motors</button>
+      <button class="btn danger" onclick="forceStop()">&#x1f480; Force Kill</button>
+    </div>
+  </div>
+
+  <div class="kb-hint">
+    Keyboard: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &middot;
+    <kbd>Q</kbd><kbd>E</kbd> turn &middot;
+    <kbd>Space</kbd><kbd>X</kbd> stop
+    <span id="kb-indicator"></span>
+  </div>
+</div>
+
+<!-- ================================================================== -->
+<!--  Section 3 — Diagnostics                                           -->
+<!-- ================================================================== -->
+<div class="section">
+  <h2 class="section-title">Diagnostics</h2>
+  <div class="btn-row">
+    <button class="btn diag" onclick="runCheck('imu_hz')">Check /imu freq</button>
+    <button class="btn diag" onclick="runCheck('rl_cmd')">Check /rl_cmd</button>
+    <button class="btn diag" onclick="runCheck('status')">Node Status</button>
+    <button class="btn diag" onclick="fetchLog()">Refresh Log</button>
+  </div>
+</div>
+
+<div id="msg" class="msg"></div>
+
+<!-- ================================================================== -->
+<!--  Section 4 — Logs                                                  -->
+<!-- ================================================================== -->
+<div class="section">
+  <h2 class="section-title">Logs</h2>
+  <div class="log-toolbar">
+    <label class="filter-toggle" title="Hide motor/EtherCAT chatter">
+      <input type="checkbox" id="filter-spam" checked onchange="renderLog()">
+      Filter motor spam
+    </label>
+    <span class="log-lines" id="log-lines">0 lines</span>
+  </div>
+  <pre id="log-box">Loading...</pre>
+</div>
+
+<!-- ================================================================== -->
+<!--  Script  (logic unchanged from previous version)                   -->
+<!-- ================================================================== -->
+<script>
+const STATUS_INTERVAL = 1500;
+const LOG_INTERVAL   = 2000;
+
+function flashMsg(text) {
+  const el = document.getElementById("msg");
+  el.textContent = text;
+  setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
+}
+
+async function startNode(node) {
+  const r = await fetch(`/start/${node}`, {method:"POST"});
+  const j = await r.json();
+  flashMsg(j.msg);
+  fetchStatus();
+}
+
+async function stopNode(node) {
+  const r = await fetch(`/stop/${node}`, {method:"POST"});
+  const j = await r.json();
+  flashMsg(j.msg);
+  fetchStatus();
+}
+
+async function runCheck(what) {
+  const r = await fetch(`/check/${what}`, {method:"POST"});
+  const j = await r.json();
+  flashMsg(j.msg);
+}
+
+async function fetchStatus() {
+  const r = await fetch("/status");
+  const s = await r.json();
+  setSt("st-imu",    s.imu_state,    s.imu);
+  setSt("st-kb",     s.keyboard_state, s.keyboard);
+  setSt("st-onnx",   s.onnx_state,   s.onnx);
+  document.getElementById("st-policy").textContent = s.onnx_active;
+
+  // Update command display
+  const cmd = s.last_rl_cmd || {};
+  document.getElementById("cmd-vx").textContent   = formatCmdVal(cmd.vx);
+  document.getElementById("cmd-vy").textContent   = formatCmdVal(cmd.vy);
+  document.getElementById("cmd-dyaw").textContent = formatCmdVal(cmd.dyaw);
+  const tsEl = document.getElementById("cmd-ts");
+  if (cmd.stale) {
+    tsEl.textContent = cmd.ts ? "(stale " + cmd.ts + ")" : "(no data)";
+    tsEl.className = "cmd-ts stale";
+  } else {
+    tsEl.textContent = cmd.ts ? "@" + cmd.ts : "";
+    tsEl.className = "cmd-ts";
+  }
+}
+
+function setSt(id, state, running) {
+  const el = document.getElementById(id);
+  el.textContent = state.toUpperCase();
+  el.className = state;  // running / stopped / error
+}
+
+function formatCmdVal(v) {
+  if (v === undefined || v === null) return "-";
+  return v.toFixed(3);
+}
+
+// ---- rl_cmd snapshot ----
+async function snapRlCmd() {
+  const r = await fetch("/check/rl_cmd_once", {method:"POST"});
+  const j = await r.json();
+  flashMsg(j.msg);
+  setTimeout(fetchStatus, 600);
+}
+
+// ---- periodic rl_cmd snapshot (every 2s when keyboard or onnx is running) ----
+let rlCmdInterval = null;
+function updateRlCmdPolling() {
+  const kbRunning = document.getElementById("st-kb").textContent === "RUNNING";
+  const onnxRunning = document.getElementById("st-onnx").textContent === "RUNNING";
+  if ((kbRunning || onnxRunning) && !rlCmdInterval) {
+    rlCmdInterval = setInterval(snapRlCmd, 2000);
+  } else if (!kbRunning && !onnxRunning && rlCmdInterval) {
+    clearInterval(rlCmdInterval);
+    rlCmdInterval = null;
+  }
+}
+
+async function fetchLog() {
+  const r = await fetch("/log");
+  const lines = await r.json();
+  renderLog(lines);
+}
+
+// ---- log highlighting ----
+const LOG_HIGHLIGHTS = [
+  { pattern: /\bERROR\b|error:|Error:|\[ERROR\]/g, cls: "hl-error" },
+  { pattern: /\bWARN(?:ING)?\b|warn(?:ing)?:/gi,   cls: "hl-warn" },
+  { pattern: /\bINFO\b|info:/gi,                    cls: "hl-info" },
+  { pattern: /\bSTOPPED\b|\bStopped\b|\bSTOP\b/g,  cls: "hl-stop" },
+  { pattern: /\bRUNNING\b|\bStarted\b|started/g,    cls: "hl-run" },
+  { pattern: /\bSAFETY\b|safety[:!]/g,              cls: "hl-error" },
+  { pattern: /\bFAILED\b|failed[:!]/g,              cls: "hl-error" },
+];
+
+const SPAM_PATTERNS = [
+  /receiveMessageThread/i,
+  /rsp_queue/i,
+  /EtherCAT.*(?:rx|tx|read|write)/i,
+  /motor.*(?:raw|register)/i,
+];
+
+let cachedLogLines = [];
+
+function renderLog(lines) {
+  cachedLogLines = lines || cachedLogLines;
+  const doFilter = document.getElementById("filter-spam")?.checked;
+  let filtered = cachedLogLines;
+  if (doFilter) {
+    filtered = cachedLogLines.filter(line => {
+      for (const pat of SPAM_PATTERNS) {
+        if (pat.test(line)) return false;
+      }
+      return true;
+    });
+  }
+  document.getElementById("log-lines").textContent = filtered.length + " lines";
+
+  const escaped = filtered.map(line => {
+    let html = line
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+    for (const {pattern, cls} of LOG_HIGHLIGHTS) {
+      html = html.replace(pattern, m => `<span class="${cls}">${m}</span>`);
+    }
+    return html;
+  });
+  const logBox = document.getElementById("log-box");
+  logBox.innerHTML = escaped.join("\n");
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+// ---- safe / force stop ----
+async function safeStop() {
+  if (!confirm("SAFE STOP:\n\n1. Publish zero /rl_cmd\n2. Stop ONNX → Keyboard → IMU\n\nProceed?")) return;
+  flashMsg("Safe Stop in progress...");
+  const r = await fetch("/stop/safe", {method:"POST"});
+  const j = await r.json();
+  flashMsg(j.msg);
+  fetchStatus();
+}
+
+async function disableMotors() {
+  if (!confirm("⚡ DISABLE MOTORS:\n\nThis will remove ALL joint torque.\nMake sure the robot is supported!\n\nProceed?")) return;
+  flashMsg("Disabling motors...");
+  const r = await fetch("/disable_motors", {method:"POST"});
+  const j = await r.json();
+  flashMsg(j.msg);
+  fetchStatus();
+}
+
+async function forceStop() {
+  if (!confirm("⚠️  FORCE KILL (EMERGENCY):\n\nImmediately SIGKILL all processes.\nMotors may lose torque abruptly!\nOnly use when Safe Stop fails.\n\nProceed?")) return;
+  flashMsg("EMERGENCY Force Kill in progress...");
+  const r = await fetch("/stop/force", {method:"POST"});
+  const j = await r.json();
+  flashMsg(j.msg);
+  fetchStatus();
+}
+
+// ---- keyboard forwarding ----
+const KB_KEYS = {
+  "w": "w", "a": "a", "s": "s", "d": "d",
+  "q": "q", "e": "e",
+  "x": "x", " ": " ",
+};
+const KB_INDICATOR = document.getElementById("kb-indicator");
+let kbFadeTimer = null;
+
+function showKeyIndicator(key) {
+  const label = key === " " ? "␣" : key.toUpperCase();
+  KB_INDICATOR.textContent = "● " + label;
+  KB_INDICATOR.className = "active";
+  if (kbFadeTimer) clearTimeout(kbFadeTimer);
+  kbFadeTimer = setTimeout(() => { KB_INDICATOR.className = ""; }, 150);
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+  const key = e.key;
+  const char = KB_KEYS[key];
+  if (char !== undefined) {
+    e.preventDefault();
+    showKeyIndicator(char);
+    fetch("/keypress", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: char }),
+    }).catch(() => {});
+  }
+});
+
+async function fetchStatusAndPoll() {
+  await fetchStatus();
+  updateRlCmdPolling();
+}
+
+setInterval(fetchStatusAndPoll, STATUS_INTERVAL);
+setInterval(fetchLog, LOG_INTERVAL);
+fetchStatusAndPoll();
+fetchLog();
+</script>
+</body>
+</html>

@@ -1,0 +1,281 @@
+/* ===================================================================
+   LENS110 Web Control Panel — Stylesheet
+   Color semantics:
+     green  = running / start actions
+     orange = stop actions
+     yellow = safe stop / stale / warnings
+     red    = danger / error / force kill
+     grey   = diagnostics / secondary / dim text
+   =================================================================== */
+
+/* ---- reset & base ---- */
+*, *::before, *::after { box-sizing: border-box; }
+
+body {
+  font-family: "Courier New", "DejaVu Sans Mono", monospace;
+  background: #1a1a1a;
+  color: #e0e0e0;
+  margin: 0;
+  padding: 20px 24px;
+  max-width: 1060px;
+}
+
+h1 {
+  font-size: 1.15em;
+  margin: 0 0 18px 0;
+  color: #fff;
+  font-weight: normal;
+  letter-spacing: 0.5px;
+}
+
+/* ---- banner ---- */
+.banner {
+  background: #b71c1c;
+  color: #fff;
+  padding: 6px 14px;
+  font-weight: bold;
+  margin-bottom: 14px;
+  border-radius: 4px;
+  font-size: 0.85em;
+}
+
+/* ===================================================================
+   Section layout
+   =================================================================== */
+.section {
+  margin-bottom: 18px;
+}
+
+.section-title {
+  font-size: 0.7em;
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+  color: #555;
+  margin: 0 0 8px 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #282828;
+}
+
+/* ===================================================================
+   Status cards
+   =================================================================== */
+.status-grid {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scard {
+  background: #222;
+  border: 1px solid #2e2e2e;
+  border-radius: 5px;
+  padding: 8px 14px;
+  min-width: 88px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.scard-label {
+  font-size: 0.65em;
+  color: #666;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+
+.scard b {
+  font-size: 0.88em;
+}
+
+/* status colour classes — applied via JS */
+.running  { color: #4caf50; }
+.stopped  { color: #e53935; }
+.error    { color: #ff1744; font-weight: bold; }
+.dim      { color: #777; }
+
+/* command card — wider, row layout */
+.cmd-scard {
+  flex: 1;
+  min-width: 260px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cmd-scard .scard-label {
+  margin-right: 4px;
+}
+
+.cmd-vals {
+  display: flex;
+  gap: 10px;
+  font-size: 0.78em;
+  color: #888;
+}
+
+.cmd-vals b {
+  color: #fff;
+}
+
+.cmd-ts {
+  font-size: 0.62em;
+  color: #444;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.cmd-ts.stale {
+  color: #f9a825;
+}
+
+/* ---- refresh icon button ---- */
+.btn-icon {
+  background: none;
+  border: 1px solid #3a3a3a;
+  color: #777;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 0.85em;
+  padding: 1px 6px;
+  font-family: inherit;
+  line-height: 1.3;
+}
+
+.btn-icon:hover {
+  color: #fff;
+  border-color: #777;
+}
+
+/* ===================================================================
+   Controls
+   =================================================================== */
+.ctrl-group {
+  margin-bottom: 10px;
+}
+
+.ctrl-label {
+  display: inline-block;
+  font-size: 0.68em;
+  color: #555;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  margin-bottom: 4px;
+}
+
+/* ---- button rows ---- */
+.btn-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ---- base button ---- */
+.btn {
+  padding: 7px 14px;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 0.8em;
+  color: #fff;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+
+.btn:hover { filter: brightness(1.18); }
+
+/* colour variants */
+.start     { background: #2e7d32; }   /* green  — start actions */
+.stop      { background: #e65100; }   /* orange — individual stop */
+.safe-stop   { background: #f9a825; color: #1a1a1a; font-weight: bold; }  /* yellow — safe stop */
+.disable-mtr { background: #bf360c; }   /* deep orange-red — disable motors */
+.danger      { background: #b71c1c; }   /* red    — force kill */
+.diag      { background: #3a3a3a; }   /* grey   — diagnostics */
+
+/* ===================================================================
+   Keyboard hint  (subtle)
+   =================================================================== */
+.kb-hint {
+  margin-top: 8px;
+  font-size: 0.68em;
+  color: #4a4a4a;
+}
+
+.kb-hint kbd {
+  background: #282828;
+  border: 1px solid #3a3a3a;
+  border-radius: 2px;
+  padding: 0 4px;
+  font-family: inherit;
+  color: #666;
+  font-size: 0.95em;
+}
+
+#kb-indicator {
+  display: inline-block;
+  margin-left: 8px;
+  color: #4a4a4a;
+  transition: color 0.1s;
+}
+
+#kb-indicator.active {
+  color: #4caf50;
+}
+
+/* ===================================================================
+   Message bar
+   =================================================================== */
+.msg {
+  margin: 6px 0;
+  min-height: 1.2em;
+  color: #ffeb3b;
+  font-size: 0.82em;
+}
+
+/* ===================================================================
+   Log area
+   =================================================================== */
+.log-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+  font-size: 0.72em;
+  color: #666;
+}
+
+.filter-toggle {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #666;
+}
+
+.filter-toggle input { margin: 0; accent-color: #4caf50; }
+
+.log-lines { font-size: 0.9em; }
+
+/* ---- log highlighting ---- */
+.hl-error { color: #ff5252; font-weight: bold; }
+.hl-warn  { color: #ffd740; }
+.hl-info  { color: #555; }
+.hl-stop  { color: #ff5252; }
+.hl-run   { color: #69f0ae; }
+
+#log-box {
+  background: #0d0d0d;
+  color: #999;
+  height: 220px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: 0.73em;
+  white-space: pre-wrap;
+  word-break: break-all;
+  border: 1px solid #282828;
+  margin: 0;
+}
