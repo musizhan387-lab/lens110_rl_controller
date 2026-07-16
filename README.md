@@ -14,6 +14,8 @@ LENS110 人形机器人 RL 行走控制包（ROS2 Humble / Ubuntu 22.04）。
 - 固定命令 ONNX 测试节点（`onnx_dryrun_node`）
 - 键盘速度控制节点（`keyboard_rl_cmd_node`）
 - 键盘控制版 ONNX 行走节点（`onnx_keyboard_node`）
+- 21 关节全身控制扩展：腿部 ONNX 行走 + 8 个手臂关节 + torso_yaw
+- 独立手臂 Web 面板（`tools/arm_pd_panel/`），通过 `/arm_cmd` 发布 8 个手臂目标
 
 ---
 
@@ -160,14 +162,19 @@ ros2 run lens110_rl_controller onnx_keyboard_node
 
 - `/imu`（IMU 数据，gyro + RPY，用于构造 obs 和安全检测）
 - `/rl_cmd`（键盘速度命令，控制行走速度和方向）
+- `/arm_cmd`（`sensor_msgs/msg/JointState`，8 个手臂关节绝对目标，单位 rad）
+
+`onnx_keyboard_node` 发布：
+
+- `/joint_states`（21 个关节，用于 RViz / Web 面板反馈；踝关节名称映射为 URDF 可视化名称）
 
 执行流程：
 
 1. 电机初始化（EtherCAT `enp3s0`）
-2. MIT 模式切换
+2. MIT 模式切换（当前版本为 21 关节：12 腿 + 8 手臂 + torso_yaw）
 3. Warmup（stand PD）：hold current 1s → ramp to default 8s → hold 2s
-4. Policy 阶段（walk PD + ONNX action）：持续运行至退出
-5. Ctrl+C → disable motors → 退出
+4. Policy 阶段：腿部使用 walk PD + ONNX action，手臂跟随 `/arm_cmd` 平滑目标，torso_yaw 固定默认值
+5. Ctrl+C / 安全触发 → disable motors → 退出
 
 验证成功的典型日志：
 
@@ -211,6 +218,42 @@ ros2 run lens110_rl_controller onnx_dryrun_node
 2. **终端 2**：启动键盘速度控制节点（第 6 节）
 3. **终端 3**：启动 ONNX 键盘控制策略节点（第 7 节）
 4. （可选）**终端 4**：用 root 视角 `ros2 topic echo /imu` 或 `/rl_cmd` 验证
+
+---
+
+## 9.1 独立手臂控制面板（新增）
+
+`tools/arm_pd_panel/` 是独立 Flask 面板，只负责 8 个手臂关节：
+
+- 发布 `/arm_cmd` (`sensor_msgs/msg/JointState`)，默认 20 Hz
+- 订阅 `/joint_states` 显示手臂实际反馈
+- 不启动/停止 IMU、键盘、ONNX、老 Web 面板或电机进程
+- Kp/Kd 输入目前是调参记录，保存到 `tools/arm_pd_panel/arm_pd_notes.json`，不会实时改变 C++ 控制器 PD 增益
+
+启动方式（机器人上）：
+
+```bash
+cd /home/lens/lens110_rl_controller
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+export ROS_DOMAIN_ID=111
+export ROS_LOCALHOST_ONLY=0
+python3 tools/arm_pd_panel/app.py --host 0.0.0.0 --port 8081
+```
+
+推荐通过有线地址访问：
+
+```text
+http://192.168.8.10:8081/
+```
+
+`/arm_cmd` 使用控制器 raw 坐标，`onnx_keyboard_node` 内部会做以下保护：
+
+- 只接受 8 个手臂关节名，忽略非手臂关节
+- 忽略 NaN/Inf 和 name/position 长度不一致的消息
+- 按每个手臂关节机械限位夹紧目标（两侧保留约 0.1 rad 缓冲）
+- 目标变化速度限制为 0.5 rad/s
+- `/arm_cmd` 超过 1.0s 无新消息时，手臂平滑回默认姿态
 
 ---
 
@@ -285,10 +328,12 @@ yis320_imu_node                           │
      │                                    │
      └──────────┬─────────────────────────┘
                 ▼
-       onnx_keyboard_node
+       onnx_keyboard_node ◀──── /arm_cmd (sensor_msgs/JointState) ─── arm_pd_panel
          ├─ obs_builder (48-dim → stacked)
          ├─ OnnxPolicy (L110_policy_0101.onnx)
-         ├─ action → target_pos (policy_alpha blend)
+         ├─ leg action → target_pos (policy_alpha blend)
+         ├─ arm targets → rate-limit + clamp
+         ├─ /joint_states → RViz / arm_pd_panel feedback
          └─ walk PD → EtherCAT → LENS110 motors
 ```
 
@@ -297,6 +342,8 @@ yis320_imu_node                           │
 ## 13. Web 控制面板
 
 通过浏览器远程控制节点启动/停止，无需在机器人上开多个终端。
+
+注意：这是 `tools/web_panel/` 的整机进程面板；新增的 `tools/arm_pd_panel/` 是独立手臂面板，见第 9.1 节。
 
 ### 安装 Flask
 

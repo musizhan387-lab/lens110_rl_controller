@@ -23,7 +23,19 @@ public:
     FINISHED        ///< Sequence complete.
   };
 
-  /// Nominal joint order used by all LENS110 leg controllers.
+  /// 12 leg joints used by the ONNX walk policy observation/action mapping.
+  static const std::vector<std::string> & policyJointNames();
+
+  /// Legacy motor command set: 12 leg joints + torso_yaw_joint.
+  static const std::vector<std::string> & controlledJointNames13();
+
+  /// 8 arm joints accepted from /arm_cmd.
+  static const std::vector<std::string> & armJointNames();
+
+  /// Full-body command set: 12 leg joints + 8 arm joints + torso_yaw_joint.
+  static const std::vector<std::string> & controlledJointNames21();
+
+  /// Backward-compatible alias for controlledJointNames13().
   static const std::vector<std::string> & jointNames();
 
   /// Default stand pose in policy coordinates (12 leg joints, YAML stand_joint_angle).
@@ -35,17 +47,38 @@ public:
   /// Joint direction mapping: real_q = direction * policy_q.
   static const std::vector<double> & jointDirection();
 
+  /// Arm default initial pose from YAML init_state.zero_joint_angle0.
+  static const std::vector<double> & armDefaultQ();
+
   /// Real (motor) default stand pose, computed from stand policy + directions.
   static std::vector<double> defaultRealQ();
 
   /// Real (motor) default walk pose, computed from walk policy + directions.
   static std::vector<double> walkDefaultRealQ();
 
+  /// Full-body stand default pose in controlledJointNames21() order.
+  static std::vector<double> defaultRealQ21();
+
+  /// Full-body walk default pose in controlledJointNames21() order.
+  static std::vector<double> walkDefaultRealQ21();
+
   /// Stand Kp gains (13 joints).
   static const std::vector<double> & standKp();
 
   /// Stand Kd gains (13 joints).
   static const std::vector<double> & standKd();
+
+  /// Stand Kp gains (21 joints).
+  static const std::vector<double> & standKp21();
+
+  /// Stand Kd gains (21 joints).
+  static const std::vector<double> & standKd21();
+
+  /// Walk Kp gains (21 joints).
+  static const std::vector<double> & walkKp21();
+
+  /// Walk Kd gains (21 joints).
+  static const std::vector<double> & walkKd21();
 
   /// Timing constants.
   static constexpr int kTargetHz = 100;

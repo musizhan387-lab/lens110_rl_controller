@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LENS110 Arm Panel</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>LENS110 Arm Panel</h1>
+      <p>8-joint arm target tuning for /arm_cmd and /joint_states feedback.</p>
+    </div>
+    <div class="state-strip">
+      <span>Domain <b id="domain">-</b></span>
+      <span>ROS <b id="ros-state" class="dim">-</b></span>
+      <span>Publish <b id="pub-state" class="stopped">OFF</b></span>
+      <span>JointState <b id="js-age" class="dim">-</b></span>
+    </div>
+  </header>
+
+  <section class="toolbar">
+    <button class="btn start" onclick="setEnabled(true)">Enable /arm_cmd</button>
+    <button class="btn stop" onclick="setEnabled(false)">Disable /arm_cmd</button>
+    <button class="btn neutral" onclick="holdActual()">Hold Actual</button>
+    <button class="btn neutral" onclick="resetTargets()">Default Pose</button>
+    <button class="btn neutral" onclick="savePdNotes()">Save PD Notes</button>
+  </section>
+
+  <section class="notice">
+    <b>PD note:</b> Kp/Kd cells are saved as tuning notes only. The current ONNX controller does not yet expose a runtime arm-PD command topic, so changing these values here will not change motor gains until the controller adds that subscriber/parameter path.
+  </section>
+
+  <section class="panel">
+    <table>
+      <thead>
+        <tr>
+          <th>Joint</th>
+          <th>Target Raw</th>
+          <th>Slider</th>
+          <th>Target Visual</th>
+          <th>Actual Visual</th>
+          <th>Error</th>
+          <th>Kp Note</th>
+          <th>Kd Note</th>
+        </tr>
+      </thead>
+      <tbody id="joint-body">
+        <tr><td colspan="8" class="dim">Loading...</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <div id="msg"></div>
+
+<script>
+const STATUS_MS = 400;
+let targets = {};
+let pdNotes = {};
+let rowsReady = false;
+let sendTimer = null;
+
+function fmt(v) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "-";
+  return Number(v).toFixed(3);
+}
+
+function flash(text) {
+  const el = document.getElementById("msg");
+  el.textContent = text;
+  setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 3500);
+}
+
+async function fetchStatus() {
+  const res = await fetch("/api/status");
+  const status = await res.json();
+  render(status);
+}
+
+function render(status) {
+  document.getElementById("domain").textContent = status.domain_id;
+  const ros = document.getElementById("ros-state");
+  ros.textContent = status.ros_ok ? "READY" : "ERROR";
+  ros.className = status.ros_ok ? "running" : "error";
+  const pub = document.getElementById("pub-state");
+  pub.textContent = status.enabled ? "ON" : "OFF";
+  pub.className = status.enabled ? "running" : "stopped";
+  const js = document.getElementById("js-age");
+  js.textContent = status.last_joint_state_age === null ? "no data" : status.last_joint_state_age.toFixed(2) + "s";
+  js.className = status.joint_state_stale ? "stale" : "running";
+
+  if (!rowsReady) {
+    buildRows(status.joints || []);
+    rowsReady = true;
+  }
+
+  for (const row of (status.joints || [])) {
+    if (!(row.name in targets)) targets[row.name] = row.target_raw;
+    if (!(row.name in pdNotes)) pdNotes[row.name] = {kp: row.kp_note, kd: row.kd_note};
+
+    const rawInput = document.getElementById("raw-" + row.name);
+    const slider = document.getElementById("slider-" + row.name);
+    if (document.activeElement !== rawInput && document.activeElement !== slider) {
+      rawInput.value = fmt(row.target_raw);
+      slider.value = row.target_raw;
+      targets[row.name] = row.target_raw;
+    }
+    document.getElementById("target-visual-" + row.name).textContent = fmt(row.target_visual);
+    document.getElementById("actual-" + row.name).textContent = fmt(row.actual_visual);
+    const err = document.getElementById("err-" + row.name);
+    err.textContent = fmt(row.error_visual);
+    const absErr = Math.abs(row.error_visual || 0);
+    err.className = absErr > 0.15 ? "err high" : (absErr > 0.05 ? "err med" : "err");
+  }
+}
+
+function buildRows(joints) {
+  const body = document.getElementById("joint-body");
+  body.innerHTML = "";
+  for (const row of joints) {
+    targets[row.name] = row.target_raw;
+    pdNotes[row.name] = {kp: row.kp_note, kd: row.kd_note};
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td class="joint">${row.name}</td>
+      <td><input id="raw-${row.name}" class="num" type="number" step="0.01" min="${row.min}" max="${row.max}" value="${fmt(row.target_raw)}"></td>
+      <td><input id="slider-${row.name}" class="slider" type="range" step="0.01" min="${row.min}" max="${row.max}" value="${row.target_raw}"></td>
+      <td id="target-visual-${row.name}" class="metric">${fmt(row.target_visual)}</td>
+      <td id="actual-${row.name}" class="metric">${fmt(row.actual_visual)}</td>
+      <td id="err-${row.name}" class="err">${fmt(row.error_visual)}</td>
+      <td><input id="kp-${row.name}" class="pd" type="number" step="1" min="0" value="${fmt(row.kp_note)}"></td>
+      <td><input id="kd-${row.name}" class="pd" type="number" step="0.1" min="0" value="${fmt(row.kd_note)}"></td>
+    `;
+    body.appendChild(tr);
+
+    const raw = document.getElementById("raw-" + row.name);
+    const slider = document.getElementById("slider-" + row.name);
+    const updateTarget = (value) => {
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) return;
+      targets[row.name] = numeric;
+      raw.value = fmt(numeric);
+      slider.value = numeric;
+      scheduleTargetSend();
+    };
+    raw.addEventListener("change", () => updateTarget(raw.value));
+    slider.addEventListener("input", () => updateTarget(slider.value));
+  }
+}
+
+function scheduleTargetSend() {
+  if (sendTimer) clearTimeout(sendTimer);
+  sendTimer = setTimeout(sendTargets, 100);
+}
+
+async function sendTargets(extra = {}) {
+  const body = Object.assign({targets}, extra);
+  const res = await fetch("/api/targets", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!data.ok) flash(data.msg);
+  if (data.status) render(data.status);
+}
+
+async function setEnabled(enabled) {
+  const res = await fetch("/api/enable", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({enabled}),
+  });
+  const data = await res.json();
+  flash(data.msg);
+  if (data.status) render(data.status);
+}
+
+async function holdActual() {
+  const res = await fetch("/api/hold_actual", {method: "POST"});
+  const data = await res.json();
+  flash(data.msg);
+  if (data.status) {
+    targets = {};
+    render(data.status);
+  }
+}
+
+async function resetTargets() {
+  const res = await fetch("/api/reset_targets", {method: "POST"});
+  const data = await res.json();
+  flash(data.msg);
+  if (data.status) {
+    targets = {};
+    render(data.status);
+  }
+}
+
+async function savePdNotes() {
+  const pd = {};
+  for (const name of Object.keys(pdNotes)) {
+    pd[name] = {
+      kp: Number(document.getElementById("kp-" + name).value),
+      kd: Number(document.getElementById("kd-" + name).value),
+    };
+  }
+  const res = await fetch("/api/pd_notes", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({pd}),
+  });
+  const data = await res.json();
+  flash(data.msg);
+  if (data.status) render(data.status);
+}
+
+setInterval(fetchStatus, STATUS_MS);
+fetchStatus();
+</script>
+</body>
+</html>

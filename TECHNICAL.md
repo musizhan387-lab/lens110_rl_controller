@@ -3,7 +3,7 @@
 使用前先手动关闭inferzero服务：
 sudo systemctl stop infer_zero
 ```
-> 版本 V2.0 | 2025-12-08 | ROS2 Humble (Ubuntu 22.04)
+> 版本 V2.1 | 2026-07-16 | ROS2 Humble (Ubuntu 22.04)
 
 ---
 
@@ -47,9 +47,12 @@ sudo systemctl stop infer_zero
 
 **未实现：**
 - ONNX 模型不包含 `torso_yaw_joint`（始终目标 0）
-- 不控制手臂关节（仅 12 个腿部关节 + torso_yaw）
+- ONNX 模型和 `onnx_dryrun_node` 不控制手臂关节；新版 `onnx_keyboard_node` 通过 `/arm_cmd` 控制 8 个手臂关节
 - `onnx_dryrun_node` 的命令参数为编译期 `constexpr`，需重新编译才能修改
 - `onnx_keyboard_node` 通过 `/rl_cmd` 话题实时接收速度命令，由 `keyboard_rl_cmd_node` 发布
+- `onnx_keyboard_node` 新增 21 关节控制路径：12 个腿部策略关节 + 8 个手臂关节 + `torso_yaw_joint`
+- 新增 `/arm_cmd` (`sensor_msgs/msg/JointState`) 手臂目标输入和 `tools/arm_pd_panel/` 独立手臂控制面板
+- 新增 `/joint_states` 发布路径，按 URDF/RViz 可视化名称输出 21 关节反馈
 
 ---
 
@@ -111,7 +114,8 @@ lens110_rl_controller/                     ← workspace 根目录
 └── tools/
     ├── reference_test_ramp_to_default.cpp  ← 旧版站立测试参考 (not compiled)
     ├── sim2sim_reference.py               ← 仿真参考 (not compiled)
-    └── web_panel/                         ← Web 远程控制面板 (Flask)
+    ├── web_panel/                         ← Web 远程控制面板 (Flask)
+    └── arm_pd_panel/                      ← 独立手臂控制面板，发布 /arm_cmd
 ```
 
 带 `**` 的文件被 CMake 编译为可执行文件或库。
@@ -169,6 +173,11 @@ lens110_rl_controller/                     ← workspace 根目录
 - **类**: `lens110_rl_controller::StandController`
 - **状态机**: `HOLD_CURRENT` (1s) → `RAMP` (8s) → `HOLD_DEFAULT` (20s) → `FINISHED`
 - **控制频率**: 100 Hz
+- **关节集合**:
+  - `policyJointNames()`：12 个腿部策略关节，供 ONNX observation/action 使用
+  - `controlledJointNames13()`：旧版 12 腿 + torso_yaw
+  - `armJointNames()`：8 个手臂关节
+  - `controlledJointNames21()`：12 腿 + 8 手臂 + torso_yaw，供新版 `onnx_keyboard_node` 下发电机命令
 - **ramp 算法**: `target[i] = (1-α)*start_q[i] + α*default_real_q[i]`
 - **静态常量**:
   - 13 个关节名称 (`leg_joints` + `torso_yaw_joint`)
@@ -177,6 +186,8 @@ lens110_rl_controller/                     ← workspace 根目录
   - 方向映射 (`joint_direction`): policy → real 坐标转换
   - 站姿增益 (`stand_kp/kd`): 髋/膝 400-500, 踝 100
   - 行走增益参考值: 髋/膝 40, 踝 5
+  - 手臂默认 raw 姿态: 左臂 `[0.4, 0.2, 0.0, 0.8]`，右臂 `[-0.4, -0.2, 0.0, 0.8]`
+  - 21 关节 PD: 手臂 stand Kp/Kd=100/2，walk Kp/Kd=20/1
 
 ---
 
@@ -275,14 +286,19 @@ target_pos[12] = 0.0                 ← torso_yaw 不参与策略
 
 #### `onnx_keyboard_node.cpp` — 键盘控制版策略节点
 
-与 `onnx_dryrun_node` 架构相同（warmup → policy），但速度命令来自 `/rl_cmd` 话题而非硬编码常量。
+与 `onnx_dryrun_node` 架构相同（warmup → policy），但速度命令来自 `/rl_cmd` 话题而非硬编码常量；当前版本同时接入 8 个手臂关节。
 
-- **订阅话题**: `/imu`（IMU 数据）, `/rl_cmd`（`geometry_msgs/msg/Twist`）
+- **订阅话题**: `/imu`（IMU 数据）, `/rl_cmd`（`geometry_msgs/msg/Twist`）, `/arm_cmd`（`sensor_msgs/msg/JointState`）
+- **发布话题**: `/joint_states`（21 关节，面向 RViz 和手臂面板反馈）
 - **命令接收**: `linear.x → vx`, `linear.y → vy`, `angular.z → dyaw`
 - **命令限幅**: vx ∈ [-0.2, 0.3], vy ∈ [-0.1, 0.1], dyaw ∈ [-0.4, 0.4]
 - **超时保护**: `/rl_cmd` 超过 0.5s 无数据 → 所有命令自动归零（停止）
 - **dyaw_bias**: 同样应用 `kDyawBias = -0.008`，公式 `cmd_dyaw + kDyawBias`
 - **kActionClipReal**: 3.0（与 dryrun 一致）
+- **腿部策略维度**: ONNX 仍只输出 12 维腿部 action，手臂不进入 ONNX observation/action
+- **手臂命令**: `/arm_cmd` 使用 8 个手臂关节绝对 raw 目标，按关节名匹配；非手臂关节、NaN/Inf、长度不一致消息会被忽略
+- **手臂保护**: 每关节机械限位夹紧，最大速度 0.5 rad/s，命令超时 1.0s 后平滑回默认姿态
+- **torso_yaw**: 固定为默认值，不参与 ONNX 和 `/arm_cmd`
 
 #### `keyboard_rl_cmd_node.cpp` — 键盘速度命令节点
 
@@ -356,9 +372,10 @@ policy_q[i] = joint_direction[i] × real_q[i]    (direction[i] ∈ {+1, -1})
 | knee (L/R) | 400 | 40 | 5 | 5 |
 | ankle_upper (L/R) | 100 | **5** | 5 | 5 |
 | ankle_lower (L/R) | 100 | **5** | 5 | 5 |
+| arm joints | 100 | 20 | 2 | 1 |
 | torso_yaw | 100 | 100 | 5 | 5 |
 
-> walk PD 踝关节增益显著低于 stand PD (5 vs 100)，策略通过 ONNX action 补偿。
+> walk PD 踝关节增益显著低于 stand PD (5 vs 100)，策略通过 ONNX action 补偿。手臂 walk PD 当前为固定常量，Web 面板里的 Kp/Kd 暂为调参记录，不会实时写入 C++ 控制器。
 
 ### 5.2 控制频率
 
@@ -423,7 +440,7 @@ policy_q[i] = joint_direction[i] × real_q[i]    (direction[i] ∈ {+1, -1})
                     └─────────────────────┘
 ```
 
-> `onnx_dryrun_node` 使用硬编码的 `kCmdVx/kCmdVy/kCmdDyaw`（均为 0.0），`onnx_keyboard_node` 通过 `/rl_cmd` 动态接收命令。
+> `onnx_dryrun_node` 使用硬编码的 `kCmdVx/kCmdVy/kCmdDyaw`（均为 0.0），`onnx_keyboard_node` 通过 `/rl_cmd` 动态接收行走速度，并通过 `/arm_cmd` 动态接收 8 个手臂目标。
 
 ---
 
@@ -434,7 +451,10 @@ policy_q[i] = joint_direction[i] × real_q[i]    (direction[i] ∈ {+1, -1})
 | IMU 超时 | `imu_age > 0.1s` | 立即 disable motors + 退出 | policy loop |
 | 倾覆检测 | `|roll| > 0.8` 或 `|pitch| > 0.8` rad | 立即 disable motors + 退出 | policy loop |
 | NaN/Inf | action 中出现非有限值 | 立即 disable motors + 退出 | policy loop |
-| 关节读取异常 | `real_q.size() < 13` | 退出控制循环 | policy loop |
+| 关节读取异常 | `real_q.size() < controlledJointNames21().size()` | disable motors + 退出控制循环 | policy loop |
+| `/arm_cmd` 非法消息 | name/position 长度不一致、非手臂关节或 NaN/Inf | 忽略非法项，保持上次有效目标 | `/arm_cmd` callback |
+| 手臂目标越界 | 超过每关节软件限位 | clamp 到安全范围并打印 warning | `/arm_cmd` callback |
+| 手臂命令超时 | `/arm_cmd` 超过 1.0s 无新消息 | 手臂目标平滑回默认姿态 | policy loop |
 | Ctrl+C | SIGINT | SpinGuard 析构 → executor.cancel() → thread.join() → disable motors | 全局 |
 
 **注意：** IMU 超时时直接 `disableMotor` 并 `break`，不使用 walk PD 保持姿态（避免 IMU 失效后继续运行）。
@@ -529,6 +549,8 @@ step=0 | imu=OK age=0.012s | obs=[-1.2, 2.3] act=[-0.5, 0.8] tgt=[-0.16, 0.14]
 | 倾覆检测阈值 | 0.8 rad |
 | action 输入限幅 | 3.0 (`kActionClipReal`，可调) |
 | obs 输入限幅 | 50.0 |
+| 手臂目标最大速度 | 0.5 rad/s |
+| `/arm_cmd` 超时 | 1.0 s |
 
 ---
 
@@ -540,6 +562,7 @@ step=0 | imu=OK age=0.012s | obs=[-1.2, 2.3] act=[-0.5, 0.8] tgt=[-0.16, 0.14]
 |---|---|
 | `rclcpp` | build + exec |
 | `sensor_msgs` | build + exec |
+| `geometry_msgs` | build + exec |
 | `std_msgs` | build + exec |
 | `ros2launch` | exec |
 
@@ -565,4 +588,17 @@ step=0 | imu=OK age=0.012s | obs=[-1.2, 2.3] act=[-0.5, 0.8] tgt=[-0.16, 0.14]
 |---|---|
 | `/dev/ttyACM0` | YIS320 IMU 串口 |
 | `enp3s0` | EtherCAT 网卡 |
-| LENS110 电机 × 13 | 12 个腿部 + 1 个 torso_yaw |
+| LENS110 电机 × 21 | 12 个腿部 + 8 个手臂 + 1 个 torso_yaw（新版 `onnx_keyboard_node`） |
+
+---
+
+## 11. 最近新增内容（2026-07-15 至 2026-07-16）
+
+本节按当前工作区未提交改动整理，便于后续提交或回滚时核对范围。
+
+1. `StandController` 拆分关节集合：新增 `policyJointNames()`、`controlledJointNames13()`、`armJointNames()`、`controlledJointNames21()`，并保留 `jointNames()` 作为旧 13 关节接口别名。
+2. `onnx_keyboard_node` 从 13 关节扩展到 21 关节 MIT 控制，腿部仍走 12 维 ONNX policy，手臂通过 `/arm_cmd` 接收绝对目标，`torso_yaw_joint` 固定默认值。
+3. 新增手臂默认姿态、21 关节 stand/walk PD 增益、手臂关节机械限位、0.5 rad/s 目标速度限制和 1.0s `/arm_cmd` 超时回默认逻辑。
+4. 新增 `/joint_states` 发布，支持 21 关节反馈，并通过 `joint_state_visual_name_map` 参数把控制器踝关节名映射到 URDF/RViz 可视化关节名。
+5. 新增 `tools/arm_pd_panel/` 独立手臂 Web 面板，默认通过 `http://192.168.8.10:8081/` 访问，发布 `/arm_cmd`，订阅 `/joint_states`，Kp/Kd 当前仅保存为调参笔记。
+6. `tools/web_panel/` 近期也有备份和界面改动记录，仍作为整机进程启动/停止面板；它和 `arm_pd_panel` 是两个独立工具。

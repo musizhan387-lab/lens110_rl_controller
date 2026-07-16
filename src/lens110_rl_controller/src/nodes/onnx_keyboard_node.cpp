@@ -15,8 +15,11 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
@@ -95,16 +98,21 @@ int main(int argc, char ** argv) {
       "src/lens110_rl_controller/models/L110_policy_0101.onnx";
 
   // ---- constants ----
-  const auto & leg_joints = StandController::jointNames();
+  const auto & policy_joints = StandController::policyJointNames();
+  const auto & controlled_joints = StandController::controlledJointNames21();
+  const auto & arm_joints = StandController::armJointNames();
   const auto & default_policy_q = StandController::defaultPolicyQ();
   const auto & joint_direction = StandController::jointDirection();
-  const auto & stand_kp = StandController::standKp();
-  const auto & stand_kd = StandController::standKd();
-  const auto default_real_q = StandController::defaultRealQ();
+  const auto & arm_default_q = StandController::armDefaultQ();
+  const auto & stand_kp = StandController::standKp21();
+  const auto & stand_kd = StandController::standKd21();
+  const auto default_real_q = StandController::defaultRealQ21();
 
   // Walk-specific defaults (YAML init_state.default_joint_angle, ankles 0.29)
   const auto & walk_default_policy_q = StandController::walkDefaultPolicyQ();
-  const auto walk_default_real_q = StandController::walkDefaultRealQ();
+  const auto walk_default_real_q = StandController::walkDefaultRealQ21();
+  const auto & walk_kp = StandController::walkKp21();
+  const auto & walk_kd = StandController::walkKd21();
 
   constexpr int kControlHz = 100;
   constexpr double kDt = 1.0 / static_cast<double>(kControlHz);
@@ -113,6 +121,142 @@ int main(int argc, char ** argv) {
 
   constexpr double kActionScale = 0.25;
   constexpr double kObsClip     = 50.0;
+
+  constexpr double kArmMaxSpeedRadPerSec = 0.5;
+  constexpr double kArmCmdTimeoutSec = 1.0;
+  // Per-joint arm software limits in controller raw coordinates [rad].
+  // These are mechanical limits with a 0.1 rad safety buffer on each side.
+  const std::unordered_map<std::string, std::pair<double, double>> arm_limit_by_name = {
+    {"left_shoulder_pitch_joint",  {-3.567811,  1.490753}},
+    {"left_shoulder_roll_joint",   { 0.020500,  3.118891}},
+    {"left_shoulder_yaw_joint",    {-1.822484,  1.827367}},
+    {"left_elbow_joint",           {-0.000862,  2.127054}},
+    {"right_shoulder_pitch_joint", {-1.477935,  3.570558}},
+    {"right_shoulder_roll_joint",  {-3.117975, -0.023857}},
+    {"right_shoulder_yaw_joint",   {-1.821874,  1.832555}},
+    {"right_elbow_joint",          { 0.003410,  2.131022}}
+  };
+
+  auto find_joint_index = [](const std::vector<std::string> & names,
+                             const std::string & joint_name) -> size_t {
+    auto it = std::find(names.begin(), names.end(), joint_name);
+    if (it == names.end()) {
+      throw std::runtime_error("joint not found: " + joint_name);
+    }
+    return static_cast<size_t>(std::distance(names.begin(), it));
+  };
+
+  const size_t torso_index = find_joint_index(controlled_joints, "torso_yaw_joint");
+
+  std::unordered_map<std::string, size_t> arm_name_to_slot;
+  std::vector<size_t> arm_controlled_indices;
+  arm_controlled_indices.reserve(arm_joints.size());
+  for (size_t i = 0; i < arm_joints.size(); ++i) {
+    arm_name_to_slot.emplace(arm_joints[i], i);
+    arm_controlled_indices.push_back(find_joint_index(controlled_joints, arm_joints[i]));
+  }
+
+  std::vector<double> arm_lower_limit(arm_default_q.size(), 0.0);
+  std::vector<double> arm_upper_limit(arm_default_q.size(), 0.0);
+  for (size_t i = 0; i < arm_default_q.size(); ++i) {
+    const auto limit_it = arm_limit_by_name.find(arm_joints[i]);
+    if (limit_it == arm_limit_by_name.end()) {
+      throw std::runtime_error("arm limit not found: " + arm_joints[i]);
+    }
+    arm_lower_limit[i] = limit_it->second.first;
+    arm_upper_limit[i] = limit_it->second.second;
+  }
+
+  const std::vector<std::string> default_joint_state_visual_name_map = {
+    "left_ankle_upper_joint:=left_ankle_roll_joint",
+    "left_ankle_lower_joint:=left_ankle_pitch_joint",
+    "right_ankle_upper_joint:=right_ankle_pitch_joint",
+    "right_ankle_lower_joint:=right_ankle_roll_joint"
+  };
+  const auto joint_state_visual_name_map_param =
+      ros_node->declare_parameter<std::vector<std::string>>(
+          "joint_state_visual_name_map",
+          default_joint_state_visual_name_map);
+
+  std::unordered_map<std::string, std::string> joint_state_visual_name_map;
+  for (const auto & mapping : joint_state_visual_name_map_param) {
+    size_t separator = mapping.find(":=");
+    size_t separator_len = 2;
+    if (separator == std::string::npos) {
+      separator = mapping.find('=');
+      separator_len = 1;
+    }
+    if (separator == std::string::npos) {
+      RCLCPP_WARN(ros_node->get_logger(),
+                  "Ignoring malformed joint_state_visual_name_map entry '%s'; expected from:=to.",
+                  mapping.c_str());
+      continue;
+    }
+
+    const std::string from = mapping.substr(0, separator);
+    const std::string to = mapping.substr(separator + separator_len);
+    if (from.empty() || to.empty()) {
+      RCLCPP_WARN(ros_node->get_logger(),
+                  "Ignoring empty joint_state_visual_name_map entry '%s'.",
+                  mapping.c_str());
+      continue;
+    }
+    joint_state_visual_name_map[from] = to;
+  }
+
+  std::vector<std::string> joint_state_names = controlled_joints;
+  for (auto & name : joint_state_names) {
+    const auto it = joint_state_visual_name_map.find(name);
+    if (it != joint_state_visual_name_map.end()) {
+      name = it->second;
+    }
+  }
+
+  auto convertToUrdfJointPosition = [](const std::string & joint_name,
+                                       double raw_position) -> double {
+    static const std::unordered_map<std::string, double> joint_sign = {
+      {"left_hip_pitch_joint", 1.0},
+      {"left_hip_roll_joint", -1.0},
+      {"left_hip_yaw_joint", -1.0},
+      {"left_knee_joint", -1.0},
+      {"left_ankle_pitch_joint", 1.0},
+      {"left_ankle_roll_joint", 1.0},
+      {"right_hip_pitch_joint", -1.0},
+      {"right_hip_roll_joint", 1.0},
+      {"right_hip_yaw_joint", -1.0},
+      {"right_knee_joint", 1.0},
+      {"right_ankle_pitch_joint", 1.0},
+      {"right_ankle_roll_joint", 1.0},
+      {"left_shoulder_pitch_joint", 1.0},
+      {"left_shoulder_roll_joint", 1.0},
+      {"left_shoulder_yaw_joint", 1.0},
+      {"left_elbow_joint", -1.0},
+      {"right_shoulder_pitch_joint", -1.0},
+      {"right_shoulder_roll_joint", 1.0},
+      {"right_shoulder_yaw_joint", 1.0},
+      {"right_elbow_joint", -1.0},
+      {"torso_yaw_joint", 1.0}
+    };
+    static const std::unordered_map<std::string, double> joint_offset = {
+      {"left_ankle_roll_joint", -0.26},
+      {"right_ankle_roll_joint", -0.26}
+    };
+
+    double sign = 1.0;
+    double offset = 0.0;
+
+    const auto sign_it = joint_sign.find(joint_name);
+    if (sign_it != joint_sign.end()) {
+      sign = sign_it->second;
+    }
+
+    const auto offset_it = joint_offset.find(joint_name);
+    if (offset_it != joint_offset.end()) {
+      offset = offset_it->second;
+    }
+
+    return sign * raw_position + offset;
+  };
 
   // ---- /rl_cmd subscriber (replaces hardcoded velocity constants) ----
   std::mutex cmd_mutex;
@@ -133,6 +277,79 @@ int main(int argc, char ** argv) {
       });
 
   std::cout << "       /rl_cmd subscriber created." << std::endl;
+
+  // ---- /arm_cmd subscriber: absolute arm joint targets in radians ----
+  std::mutex arm_mutex;
+  std::vector<double> arm_cmd_target = arm_default_q;
+  std::vector<double> arm_cmd_filtered = arm_default_q;
+  rclcpp::Time last_arm_cmd_time = ros_node->now();
+  bool arm_cmd_received = false;
+  bool arm_accepting_cmd = true;
+  bool arm_timeout_reported = false;
+
+  auto arm_cmd_sub = ros_node->create_subscription<sensor_msgs::msg::JointState>(
+      "/arm_cmd",
+      rclcpp::QoS(10),
+      [&](const sensor_msgs::msg::JointState::SharedPtr msg) {
+        std::lock_guard<std::mutex> lock(arm_mutex);
+        if (!arm_accepting_cmd) {
+          RCLCPP_WARN(ros_node->get_logger(),
+                      "Ignoring /arm_cmd because controller is in safety stop.");
+          return;
+        }
+        if (msg->name.size() != msg->position.size()) {
+          RCLCPP_WARN(ros_node->get_logger(),
+                      "Ignoring /arm_cmd: name size (%zu) != position size (%zu).",
+                      msg->name.size(), msg->position.size());
+          return;
+        }
+
+        bool any_valid = false;
+        for (size_t i = 0; i < msg->name.size(); ++i) {
+          const auto it = arm_name_to_slot.find(msg->name[i]);
+          if (it == arm_name_to_slot.end()) {
+            RCLCPP_WARN(ros_node->get_logger(),
+                        "Ignoring non-arm joint in /arm_cmd: %s",
+                        msg->name[i].c_str());
+            continue;
+          }
+
+          if (!std::isfinite(msg->position[i])) {
+            RCLCPP_WARN(ros_node->get_logger(),
+                        "Ignoring NaN/Inf /arm_cmd target for %s.",
+                        msg->name[i].c_str());
+            continue;
+          }
+
+          const size_t arm_slot = it->second;
+          const double raw_target = msg->position[i];
+          const double clamped_target = std::clamp(
+              raw_target, arm_lower_limit[arm_slot], arm_upper_limit[arm_slot]);
+          if (clamped_target != raw_target) {
+            RCLCPP_WARN(ros_node->get_logger(),
+                        "Clamped /arm_cmd target for %s from %.6f to %.6f rad.",
+                        msg->name[i].c_str(), raw_target, clamped_target);
+          }
+
+          arm_cmd_target[arm_slot] = clamped_target;
+          any_valid = true;
+        }
+
+        if (any_valid) {
+          arm_cmd_received = true;
+          arm_timeout_reported = false;
+          last_arm_cmd_time = ros_node->now();
+        }
+      });
+
+  std::cout << "       /arm_cmd subscriber created for "
+            << arm_joints.size() << " arm joints." << std::endl;
+
+  auto stop_accepting_arm_commands = [&]() {
+    std::lock_guard<std::mutex> lock(arm_mutex);
+    arm_accepting_cmd = false;
+    arm_cmd_target = arm_default_q;
+  };
 
   // ---- policy control parameters ----
   constexpr bool   kEnablePolicyControl = true;
@@ -155,18 +372,6 @@ int main(int argc, char ** argv) {
       case StandMode::STATIC_STAND: return "STATIC_STAND";
     }
     return "UNKNOWN";
-  };
-
-  // ---- walk PD gains (from config) ----
-  const std::vector<double> walk_kp = {
-      40.0,  40.0,  40.0,  40.0,   5.0,   5.0,
-      40.0,  40.0,  40.0,  40.0,   5.0,   5.0,
-     100.0
-  };
-  const std::vector<double> walk_kd = {
-       5.0,   5.0,   5.0,   5.0,   5.0,   5.0,
-       5.0,   5.0,   5.0,   5.0,   5.0,   5.0,
-       5.0
   };
 
   // ---- timing ----
@@ -200,8 +405,8 @@ int main(int argc, char ** argv) {
   std::cout << "       OK" << std::endl;
 
   std::vector<double> real_q;
-  if (motor.getCurrentPosition(leg_joints, real_q) != 0 ||
-      real_q.size() < leg_joints.size()) {
+  if (motor.getCurrentPosition(controlled_joints, real_q) != 0 ||
+      real_q.size() < controlled_joints.size()) {
     std::cerr << "ERROR: failed to read joint positions." << std::endl;
     rclcpp::shutdown();
     return -1;
@@ -211,32 +416,41 @@ int main(int argc, char ** argv) {
       "/joint_states", rclcpp::QoS(10));
 
   auto publish_joint_states = [&]() {
-    if (real_q.size() < leg_joints.size()) {
+    if (real_q.size() < controlled_joints.size()) {
       return;
     }
 
     sensor_msgs::msg::JointState msg;
     msg.header.stamp = ros_node->now();
-    msg.name = leg_joints;
-    msg.position.assign(real_q.begin(), real_q.begin() + leg_joints.size());
+    std::vector<double> joint_state_positions;
+    joint_state_positions.reserve(controlled_joints.size());
+    for (size_t i = 0; i < controlled_joints.size(); ++i) {
+      joint_state_positions.push_back(
+          convertToUrdfJointPosition(joint_state_names[i], real_q[i]));
+    }
+
+    msg.name = joint_state_names;
+    msg.position = joint_state_positions;
     joint_state_pub->publish(msg);
   };
 
   publish_joint_states();
   std::cout << "       /joint_states publisher created with "
-            << leg_joints.size() << " joints." << std::endl;
+            << joint_state_names.size() << " joints, "
+            << joint_state_visual_name_map.size()
+            << " visual name remaps." << std::endl;
 
   // ==================================================================
   //  2. Switch to MIT (stand PD for warmup)
   // ==================================================================
   std::cout << "[2/5] Switching to MIT mode..." << std::endl;
-  motor.disableMotor(leg_joints);
+  motor.disableMotor(controlled_joints);
   std::this_thread::sleep_for(200ms);
 
-  std::vector<MotorModeEnum> modes(leg_joints.size(), MODE_MIT);
-  motor.setMotorMode(leg_joints, modes);
+  std::vector<MotorModeEnum> modes(controlled_joints.size(), MODE_MIT);
+  motor.setMotorMode(controlled_joints, modes);
   std::this_thread::sleep_for(200ms);
-  motor.enableMotor(leg_joints);
+  motor.enableMotor(controlled_joints);
   std::this_thread::sleep_for(500ms);
 
   // ==================================================================
@@ -245,13 +459,13 @@ int main(int argc, char ** argv) {
   std::cout << "[3/5] Warmup (stand PD): holding current → ramp → hold..."
             << std::endl;
 
-  const std::vector<double> zero_vel(leg_joints.size(), 0.0);
-  const std::vector<double> zero_tau(leg_joints.size(), 0.0);
+  const std::vector<double> zero_vel_21(controlled_joints.size(), 0.0);
+  const std::vector<double> zero_tau_21(controlled_joints.size(), 0.0);
 
   // --- hold current (1 s) ---
   std::cout << "       Hold current 1s..." << std::endl;
   for (int i = 0; i < kHoldCurrentSteps; ++i) {
-    motor.setTargetMit(leg_joints, real_q, zero_vel, zero_tau,
+    motor.setTargetMit(controlled_joints, real_q, zero_vel_21, zero_tau_21,
                        stand_kp, stand_kd);
     std::this_thread::sleep_for(kCycleTimeUs);
   }
@@ -261,11 +475,11 @@ int main(int argc, char ** argv) {
   std::vector<double> start_q = real_q;
   for (int step = 1; step <= kRampSteps; ++step) {
     double alpha = static_cast<double>(step) / kRampSteps;
-    std::vector<double> tgt(13, 0.0);
-    for (int i = 0; i < 13; ++i) {
+    std::vector<double> tgt(controlled_joints.size(), 0.0);
+    for (size_t i = 0; i < controlled_joints.size(); ++i) {
       tgt[i] = (1.0 - alpha) * start_q[i] + alpha * default_real_q[i];
     }
-    motor.setTargetMit(leg_joints, tgt, zero_vel, zero_tau,
+    motor.setTargetMit(controlled_joints, tgt, zero_vel_21, zero_tau_21,
                        stand_kp, stand_kd);
     if (step % 100 == 0) {
       std::cout << "         ramp step=" << step << " alpha=" << alpha
@@ -277,7 +491,7 @@ int main(int argc, char ** argv) {
   // --- hold default (2 s, still stand PD) ---
   std::cout << "       Hold default 2s..." << std::endl;
   for (int i = 0; i < kWarmupHoldSteps; ++i) {
-    motor.setTargetMit(leg_joints, default_real_q, zero_vel, zero_tau,
+    motor.setTargetMit(controlled_joints, default_real_q, zero_vel_21, zero_tau_21,
                        stand_kp, stand_kd);
     std::this_thread::sleep_for(kCycleTimeUs);
   }
@@ -330,8 +544,8 @@ int main(int argc, char ** argv) {
             << (kEnablePolicyControl ? "true" : "false") << std::endl;
   std::cout << "================================================" << std::endl;
 
-  std::vector<float>  last_applied_action(12, 0.0f);
-  std::vector<float>  last_inferred_action(12, 0.0f);
+  std::vector<float>  last_applied_action(policy_joints.size(), 0.0f);
+  std::vector<float>  last_inferred_action(policy_joints.size(), 0.0f);
   std::vector<double> prev_real_q = default_real_q;
   double phase_time = 0.0;
   int    step       = 0;
@@ -345,31 +559,36 @@ int main(int argc, char ** argv) {
     double last_cmd_age = 999.0;
 
     // --- read q ---
-    int ret_q_loop = motor.getCurrentPosition(leg_joints, real_q);
+    int ret_q_loop = motor.getCurrentPosition(controlled_joints, real_q);
     if (ret_q_loop != 0) {
-      std::cerr << "WARN: getCurrentPosition ret=" << ret_q_loop
+      exit_reason = "motor_read_error";
+      std::cerr << "ERROR: getCurrentPosition ret=" << ret_q_loop
                 << " step=" << step << std::endl;
+      stop_accepting_arm_commands();
+      motor.disableMotor(controlled_joints);
+      break;
     }
-    if (real_q.size() < 13) {
+    if (real_q.size() < controlled_joints.size()) {
       exit_reason = "incomplete_joint_read";
       std::cerr << "ERROR: incomplete joint reading. ret=" << ret_q_loop
                 << " q_size=" << real_q.size()
                 << " step=" << step << std::endl;
+      stop_accepting_arm_commands();
       break;
     }
 
     publish_joint_states();
 
     // --- estimate dq ---
-    std::vector<double> real_dq(13, 0.0);
-    for (size_t i = 0; i < 13; ++i) {
+    std::vector<double> real_dq(controlled_joints.size(), 0.0);
+    for (size_t i = 0; i < controlled_joints.size(); ++i) {
       real_dq[i] = (real_q[i] - prev_real_q[i]) / kDt;
     }
     prev_real_q = real_q;
 
     // --- policy coordinates ---
-    std::vector<double> policy_q(12, 0.0), policy_dq(12, 0.0);
-    for (int i = 0; i < 12; ++i) {
+    std::vector<double> policy_q(policy_joints.size(), 0.0), policy_dq(policy_joints.size(), 0.0);
+    for (size_t i = 0; i < policy_joints.size(); ++i) {
       policy_q[i]  = joint_direction[i] * real_q[i];
       policy_dq[i] = joint_direction[i] * real_dq[i];
     }
@@ -406,7 +625,8 @@ int main(int argc, char ** argv) {
                 << " yaw=" << yaw
                 << " q_size=" << real_q.size()
                 << std::endl;
-      motor.disableMotor(leg_joints);
+      stop_accepting_arm_commands();
+      motor.disableMotor(controlled_joints);
       break;
     }
 
@@ -424,7 +644,7 @@ int main(int argc, char ** argv) {
         cur_cmd_vy   = cmd_vy;
         cur_cmd_dyaw = cmd_dyaw;
       }
-      // else: timeout → all zeros (stop safely)
+      // else: timeout -> all zeros (stop safely)
     }
 
     // --- static stand state machine ---
@@ -483,7 +703,7 @@ int main(int argc, char ** argv) {
 
     // --- ONNX inference ---
     bool inferred = false;
-    std::vector<float> action(12, 0.0f);
+    std::vector<float> action(policy_joints.size(), 0.0f);
     std::vector<float> obs_input, single_obs;
 
     if (imu_fresh) {
@@ -536,7 +756,8 @@ int main(int argc, char ** argv) {
                     << " cmd_age=" << last_cmd_age
                     << " infer_dt_ms=" << infer_dt_ms
                     << std::endl;
-          motor.disableMotor(leg_joints);
+          stop_accepting_arm_commands();
+          motor.disableMotor(controlled_joints);
           running = false;
           break;
         }
@@ -545,7 +766,7 @@ int main(int argc, char ** argv) {
     }
 
     // --- compute motor targets ---
-    std::vector<double> target_pos = default_real_q;  // fallback
+    std::vector<double> target_pos_21 = default_real_q;  // fallback
 
     if (inferred) {
       // 1. Clip raw action to real limits
@@ -565,17 +786,46 @@ int main(int argc, char ** argv) {
       //    real_target[i]   = joint_direction[i] * policy_target[i]
       //    target_pos[i]    = walk_default_real_q[i] +
       //        policy_alpha * (real_target[i] - walk_default_real_q[i])
-      for (int i = 0; i < 12; ++i) {
+      for (size_t i = 0; i < policy_joints.size(); ++i) {
         double policy_target =
             walk_default_policy_q[i] + clipped[i] * kActionScale;
         double real_target =
             joint_direction[i] * policy_target;
-        target_pos[i] =
+        target_pos_21[i] =
             walk_default_real_q[i] +
             kPolicyAlpha * (real_target - walk_default_real_q[i]);
       }
-      target_pos[12] = 0.0;  // torso_yaw always 0
+      target_pos_21[torso_index] = walk_default_real_q[torso_index];  // torso_yaw fixed default
     }
+
+    // --- arm command timeout + smoothing ---
+    std::vector<double> local_arm_target = arm_default_q;
+    double arm_cmd_age = 999.0;
+    {
+      std::lock_guard<std::mutex> lock(arm_mutex);
+      if (arm_accepting_cmd && arm_cmd_received) {
+        arm_cmd_age = (ros_node->now() - last_arm_cmd_time).seconds();
+        if (arm_cmd_age <= kArmCmdTimeoutSec) {
+          local_arm_target = arm_cmd_target;
+          arm_timeout_reported = false;
+        } else {
+          if (!arm_timeout_reported) {
+            RCLCPP_WARN(ros_node->get_logger(),
+                        "/arm_cmd timeout %.3fs > %.3fs; returning arms to defaults.",
+                        arm_cmd_age, kArmCmdTimeoutSec);
+            arm_timeout_reported = true;
+          }
+        }
+      }
+    }
+
+    const double max_arm_delta = kArmMaxSpeedRadPerSec * kDt;
+    for (size_t i = 0; i < arm_joints.size(); ++i) {
+      const double delta = local_arm_target[i] - arm_cmd_filtered[i];
+      arm_cmd_filtered[i] += std::clamp(delta, -max_arm_delta, max_arm_delta);
+      target_pos_21[arm_controlled_indices[i]] = arm_cmd_filtered[i];
+    }
+    target_pos_21[torso_index] = walk_default_real_q[torso_index];
 
     // --- send motor command (walk PD during policy phase) ---
     if (!imu_fresh) {
@@ -595,11 +845,12 @@ int main(int argc, char ** argv) {
                 << " infer_dt_ms=" << infer_dt_ms
                 << " q_size=" << real_q.size()
                 << std::endl;
-      motor.disableMotor(leg_joints);
+      stop_accepting_arm_commands();
+      motor.disableMotor(controlled_joints);
       break;
     }
 
-    int ret_set_target = motor.setTargetMit(leg_joints, target_pos, zero_vel, zero_tau,
+    int ret_set_target = motor.setTargetMit(controlled_joints, target_pos_21, zero_vel_21, zero_tau_21,
                                             walk_kp, walk_kd);
     if (ret_set_target != 0) {
       std::cerr << "WARN: setTargetMit ret=" << ret_set_target
@@ -621,7 +872,7 @@ int main(int argc, char ** argv) {
       if (inferred) vecMinMax(action, act_min, act_max);
 
       double tgt_min = 0, tgt_max = 0;
-      vecMinMax(target_pos, tgt_min, tgt_max);
+      vecMinMax(target_pos_21, tgt_min, tgt_max);
 
       std::cout << "[" << standModeName(stand_mode)
                 << "] step=" << step
@@ -659,8 +910,8 @@ int main(int argc, char ** argv) {
       if (inferred) {
         std::cout << "  act[0:3]=" << action[0] << "," << action[1]
                   << "," << action[2]
-                  << " | tgt[0:3]=" << target_pos[0] << ","
-                  << target_pos[1] << "," << target_pos[2]
+                  << " | tgt[0:3]=" << target_pos_21[0] << ","
+                  << target_pos_21[1] << "," << target_pos_21[2]
                   << std::endl;
 	    }
 
@@ -695,7 +946,7 @@ int main(int argc, char ** argv) {
   }
   std::cout << "Disabling motors... reason=" << exit_reason
             << " final_step=" << step << std::endl;
-  motor.disableMotor(leg_joints);
+  motor.disableMotor(controlled_joints);
   std::this_thread::sleep_for(300ms);
 
   std::cout << "================================================" << std::endl;

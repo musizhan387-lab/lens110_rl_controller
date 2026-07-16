@@ -16,7 +16,25 @@ namespace lens110_rl_controller {
 //  Static constants
 // ======================================================================
 
-const std::vector<std::string> & StandController::jointNames() {
+const std::vector<std::string> & StandController::policyJointNames() {
+  static const std::vector<std::string> names = {
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_upper_joint",
+    "left_ankle_lower_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_upper_joint",
+    "right_ankle_lower_joint"
+  };
+  return names;
+}
+
+const std::vector<std::string> & StandController::controlledJointNames13() {
   static const std::vector<std::string> names = {
     "left_hip_pitch_joint",
     "left_hip_roll_joint",
@@ -33,6 +51,60 @@ const std::vector<std::string> & StandController::jointNames() {
     "torso_yaw_joint"
   };
   return names;
+}
+
+const std::vector<std::string> & StandController::armJointNames() {
+  static const std::vector<std::string> names = {
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_joint",
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_joint"
+  };
+  return names;
+}
+
+const std::vector<std::string> & StandController::controlledJointNames21() {
+  static const std::vector<std::string> names = {
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_upper_joint",
+    "left_ankle_lower_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_upper_joint",
+    "right_ankle_lower_joint",
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_joint",
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_joint",
+    "torso_yaw_joint"
+  };
+  return names;
+}
+
+const std::vector<std::string> & StandController::jointNames() {
+  return controlledJointNames13();
+}
+
+const std::vector<double> & StandController::armDefaultQ() {
+  // All-zero arm defaults — arms start at neutral motor position.
+  static const std::vector<double> q = {
+    0.4, 0.2, 0.0, 0.8,
+    -0.4, -0.2, 0.0, 0.8
+  };
+  return q;
 }
 
 /// Stand pose (YAML init_state.stand_joint_angle, ankles 0.26).
@@ -83,6 +155,28 @@ std::vector<double> StandController::walkDefaultRealQ() {
   return real;
 }
 
+std::vector<double> StandController::defaultRealQ21() {
+  const auto leg_torso = defaultRealQ();
+  const auto & arm_default = armDefaultQ();
+  std::vector<double> real;
+  real.reserve(21);
+  real.insert(real.end(), leg_torso.begin(), leg_torso.begin() + 12);
+  real.insert(real.end(), arm_default.begin(), arm_default.end());
+  real.push_back(leg_torso[12]);
+  return real;
+}
+
+std::vector<double> StandController::walkDefaultRealQ21() {
+  const auto leg_torso = walkDefaultRealQ();
+  const auto & arm_default = armDefaultQ();
+  std::vector<double> real;
+  real.reserve(21);
+  real.insert(real.end(), leg_torso.begin(), leg_torso.begin() + 12);
+  real.insert(real.end(), arm_default.begin(), arm_default.end());
+  real.push_back(leg_torso[12]);
+  return real;
+}
+
 const std::vector<double> & StandController::standKp() {
   static const std::vector<double> kp = {
     400.0, 500.0, 300.0, 400.0, 100.0, 100.0,
@@ -96,6 +190,50 @@ const std::vector<double> & StandController::standKd() {
   static const std::vector<double> kd = {
     5.0, 5.0, 5.0, 5.0, 5.0, 5.0,
     5.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+    5.0
+  };
+  return kd;
+}
+
+const std::vector<double> & StandController::standKp21() {
+  static const std::vector<double> kp = {
+    400.0, 500.0, 300.0, 400.0, 100.0, 100.0,
+    400.0, 500.0, 300.0, 400.0, 100.0, 100.0,
+    100.0, 100.0, 100.0, 100.0,
+    100.0, 100.0, 100.0, 100.0,
+    100.0
+  };
+  return kp;
+}
+
+const std::vector<double> & StandController::standKd21() {
+  static const std::vector<double> kd = {
+    5.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+    5.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+    2.0, 2.0, 2.0, 2.0,
+    2.0, 2.0, 2.0, 2.0,
+    5.0
+  };
+  return kd;
+}
+
+const std::vector<double> & StandController::walkKp21() {
+  static const std::vector<double> kp = {
+    40.0, 40.0, 40.0, 40.0, 5.0, 5.0,
+    40.0, 40.0, 40.0, 40.0, 5.0, 5.0,
+    20.0, 20.0, 20.0, 20.0,
+    20.0, 20.0, 20.0, 20.0,
+    100.0
+  };
+  return kp;
+}
+
+const std::vector<double> & StandController::walkKd21() {
+  static const std::vector<double> kd = {
+    5.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+    5.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+    1.0, 1.0, 1.0, 1.0,
+    1.0, 1.0, 1.0, 1.0,
     5.0
   };
   return kd;
